@@ -346,10 +346,11 @@ function migrateCacheDir() {
  * 同一时刻只下载一集(片内 SEG_TASK_WORKERS 并发), 排队 FIFO, 避免挤占播放带宽;
  * 任务记录存 data/cache-tasks.json, 重启后仍显示各集缓存状态。 */
 const CACHE_TASKS_FILE = path.join(DATA_DIR, 'cache-tasks.json');
-const SEG_TASK_WORKERS = 4;    // 单任务并发取片数(实测 4 约 0.9MB/s, 再高会被 CDN 掐连接)
+const SEG_TASK_WORKERS = 4;    // 单集内并发取片数
+const MAX_TASK_WORKERS = 2;    // 同时下载的集数(2 路 x 4 并发 = 8 在途, 实测打满本机 ~2.3MB/s 带宽)
 const cacheTasks = new Map();  // key -> 任务(含已完成记录, 供页面显示"已缓存")
 const cacheQueue = [];         // 排队中的任务 key(FIFO)
-let cacheRunningKey = null;    // 当前正在下载的任务 key
+const cacheRunning = new Set(); // 正在下载的任务 key(最多 MAX_TASK_WORKERS 个)
 
 const taskKey = (file, videoId, gi, i) => `${file}::${videoId}::${gi}::${i}`;
 const nowStr = () => new Date().toLocaleString('zh-CN', { hour12: false });
@@ -372,7 +373,7 @@ function enqueueCacheTask({ file, videoId, gi, ei, v, ep }) {
     done.error = '';
     done.updatedAt = nowStr();
     cacheTasks.set(key, done);
-    persistCacheTasks();
+    persistCacheTasks(true);
     return done;
   }
   const exist = cacheTasks.get(key);
@@ -387,7 +388,7 @@ function enqueueCacheTask({ file, videoId, gi, ei, v, ep }) {
   };
   cacheTasks.set(key, task);
   cacheQueue.push(key);
-  persistCacheTasks();
+  persistCacheTasks(true);
   pumpCacheQueue();
   return task;
 }
@@ -420,11 +421,36 @@ function loadCacheTasks() {
   } catch {}
 }
 
-function persistCacheTasks() {
+/* 任务记录落盘: 原先每下载一波(4 片)就同步写一次, 两集并行时高频阻塞事件循环,
+ * 实测把下载速率压到 1.0MB/s(带宽上限约 2.3MB/s)。改为节流异步落盘:
+ * 高频调用只置脏标记, 最多每 1.5 秒真正写一次, 退出前尽量补写。 */
+let persistTimer = null;
+let persistDirty = false;
+
+function persistCacheTasksNow() {
   const items = {};
   for (const [k, t] of cacheTasks) items[k] = t;
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(CACHE_TASKS_FILE, JSON.stringify({ items }, null, 1), 'utf8');
+  const text = JSON.stringify({ items }, null, 1);
+  fs.promises.mkdir(DATA_DIR, { recursive: true })
+    .then(() => fs.promises.writeFile(CACHE_TASKS_FILE, text, 'utf8'))
+    .catch(() => {});
+}
+
+function persistCacheTasks(force) {
+  persistDirty = true;
+  if (force) { // 关键节点(状态变更/入队/取消)立即落盘
+    if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
+    persistDirty = false;
+    persistCacheTasksNow();
+    return;
+  }
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    if (!persistDirty) return;
+    persistDirty = false;
+    persistCacheTasksNow();
+  }, 1500);
 }
 
 function fetchText(url) {
@@ -476,7 +502,7 @@ async function fetchSegWithRetry(url, idx, total) {
 async function runCacheTask(task) {
   task.status = 'running';
   task.updatedAt = nowStr();
-  persistCacheTasks();
+  persistCacheTasks(true);
   const tsPath = epiTsPath(task.url);
   const partPath = tsPath + '.part';
   let handle = null;
@@ -492,24 +518,53 @@ async function runCacheTask(task) {
     await fs.promises.unlink(partPath).catch(() => {}); // 清掉上次中断的半成品
     handle = await fs.promises.open(partPath, 'w');
 
-    const segments = [];   // [{ url, offset, length }]
+    const segments = new Array(segs.length); // 按分片下标占位, 保证单文件内顺序
     let offset = 0;
-    for (let i = 0; i < segs.length; i += SEG_TASK_CONC) {
-      if (task.status !== 'running') break;
-      const wave = segs.slice(i, i + SEG_TASK_CONC);
-      const bufs = await Promise.all(wave.map((u, k) => fetchSegWithRetry(u, i + k, segs.length)));
-      for (let k = 0; k < wave.length; k++) {
-        const buf = bufs[k];
-        await handle.write(buf, 0, buf.length, offset);
-        segments.push({ url: wave[k], offset, length: buf.length });
-        offset += buf.length;
-        task.done += 1;
-        task.bytes += buf.length;
+    let cursor = 0;                          // 下一个要写盘的分片下标
+    let doneBytes = 0;
+    const ready = new Map();                 // 已下载完但还没轮到写盘的分片: idx -> Buffer
+
+    // 滑动窗口: 始终维持 SEG_TASK_CONC 个分片在途, 不再"等一批全部完成"
+    // (波次模式会被最慢的一片拖住, 实测把速率压到 0.6~1.0MB/s)
+    // flush 是串行的: 多个 worker 同时补位时用 flushing 标志排队, 避免重复写同一片
+    let flushing = false;
+    const flush = async () => {
+      if (flushing) return;
+      flushing = true;
+      try {
+        while (ready.has(cursor)) {
+          const buf = ready.get(cursor);
+          ready.delete(cursor);
+          await handle.write(buf, 0, buf.length, offset);
+          segments[cursor] = { url: segs[cursor], offset, length: buf.length };
+          offset += buf.length;
+          doneBytes += buf.length;
+          cursor++;
+        }
+      } finally {
+        flushing = false;
+        task.done = cursor;
+        task.bytes = doneBytes;
+        task.sizeMB = +(doneBytes / 1048576).toFixed(1);
+        task.updatedAt = nowStr();
       }
-      task.sizeMB = +(task.bytes / 1048576).toFixed(1);
-      task.updatedAt = nowStr();
-      persistCacheTasks();
-    }
+    };
+
+    let nextIdx = 0;
+    const worker = async () => {
+      while (task.status === 'running') {
+        const i = nextIdx++;
+        if (i >= segs.length) return;
+        const buf = await fetchSegWithRetry(segs[i], i, segs.length);
+        if (task.status !== 'running') return; // 已取消: 丢掉在途结果
+        ready.set(i, buf);
+        await flush();
+        persistCacheTasks();
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(SEG_TASK_CONC, segs.length) }, worker));
+    while (flushing) await new Promise(r => setTimeout(r, 20)); // 等最后一次写盘收尾
+    await flush();
     await handle.close();
     handle = null;
 
@@ -538,26 +593,30 @@ async function runCacheTask(task) {
     await fs.promises.unlink(partPath).catch(() => {});
     if (task.status === 'running') { task.status = 'error'; task.error = e.message; }
   } finally {
-    // 收尾清掉"进行中"标记, 后续播放可正常落散片缓存(变量在 try 前声明, 失败时可能是空)
+    // 只清本任务登记的分片(多任务并行时不能 clear, 会误伤其他任务);
+    // 取 playlist 就失败时 segUrls 为空, 本来就没登记过
     if (segUrls) segUrls.forEach(u => epiPending.delete(u));
-    else if (task.url) epiPending.clear();
   }
   task.updatedAt = nowStr();
-  persistCacheTasks();
+  persistCacheTasks(true);
 }
 
+/* 队列调度: 同时跑最多 MAX_TASK_WORKERS 集(2 集 x 4 并发 = 8 个分片在途)。
+ * 实测同一 CDN 内超过 ~12 在途反而变慢(本机带宽 ~2.3MB/s 才是瓶颈),
+ * 所以靠"多集并行 + 每集小并发"而不是把单集并发开大。 */
 function pumpCacheQueue() {
-  if (cacheRunningKey || !cacheQueue.length) return;
-  const key = cacheQueue.shift();
-  const task = cacheTasks.get(key);
-  if (!task || task.status !== 'queued') return pumpCacheQueue();
-  cacheRunningKey = key;
-  runCacheTask(task).catch(e => {
-    task.status = 'error'; task.error = e.message; task.updatedAt = nowStr(); persistCacheTasks();
-  }).finally(() => {
-    cacheRunningKey = null;
-    pumpCacheQueue();
-  });
+  while (cacheRunning.size < MAX_TASK_WORKERS && cacheQueue.length) {
+    const key = cacheQueue.shift();
+    const task = cacheTasks.get(key);
+    if (!task || task.status !== 'queued') continue; // 已取消/移除: 跳过继续填充
+    cacheRunning.add(key);
+    runCacheTask(task).catch(e => {
+      task.status = 'error'; task.error = e.message; task.updatedAt = nowStr(); persistCacheTasks(true);
+    }).finally(() => {
+      cacheRunning.delete(key);
+      pumpCacheQueue(); // 空出一个位置: 立即补下一个
+    });
+  }
 }
 
 /* ---------------- m3u8 重写 ---------------- */
@@ -765,7 +824,7 @@ const server = http.createServer(async (req, res) => {
           if (qi >= 0) cacheQueue.splice(qi, 1);
           t.status = 'canceled'; // 下载循环检测到后自动收尾
           t.updatedAt = nowStr();
-          persistCacheTasks();
+          persistCacheTasks(true);
         }
         return json(res, 200, { ok: true });
       }
@@ -777,7 +836,7 @@ const server = http.createServer(async (req, res) => {
           t.status = 'canceled';
         }
         cacheTasks.delete(key);
-        persistCacheTasks();
+        persistCacheTasks(true);
         return json(res, 200, { ok: true });
       }
       if (body.action === 'clearErrors') { // 清掉失败/中断记录, 页面不再显示红角标
@@ -785,7 +844,7 @@ const server = http.createServer(async (req, res) => {
         for (const [k, t] of [...cacheTasks]) {
           if (t.status === 'error' || t.status === 'canceled') { cacheTasks.delete(k); n++; }
         }
-        persistCacheTasks();
+        persistCacheTasks(true);
         return json(res, 200, { ok: true, cleared: n });
       }
       if (body.action === 'delete') { // 删除该集的整集单文件缓存(磁盘上直接少一个大文件)
@@ -810,7 +869,7 @@ const server = http.createServer(async (req, res) => {
           }
         }
         cacheTasks.delete(key);
-        persistCacheTasks();
+        persistCacheTasks(true);
         return json(res, 200, { ok: true, freedMB: +freedMB.toFixed(1) });
       }
       return json(res, 400, { error: 'bad action' });
