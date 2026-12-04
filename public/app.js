@@ -194,7 +194,7 @@ function renderDetail(opts = {}) {
           : ''}
         <div class="cache-bar">
           <button class="btn" onclick="cacheAll()">⬇ 全部缓存</button>
-          <span>点分集右下角角标可单独缓存, 缓存过的集重看秒加载</span>
+          <span id="cache-summary"></span>
         </div>
         <div class="ep-grid">
           ${g.episodes.map((e, i) => `
@@ -433,6 +433,7 @@ function cacheChipHtml(i) {
 }
 
 function updateCacheChips() {
+  updateCacheSummary();
   document.querySelectorAll('.ck[data-ck]').forEach(el => {
     const i = +el.dataset.ck;
     const t = state.cacheTasks[cacheKeyOf(i)];
@@ -448,6 +449,48 @@ function updateCacheChips() {
     el.textContent = txt;
     el.title = tip;
   });
+}
+
+// 详情页顶部汇总: 已缓存几集 / 共多大 / 还有多少在队列
+function updateCacheSummary() {
+  const box = document.getElementById('cache-summary');
+  const v = state.video;
+  if (!box || !v) return;
+  const eps = v.groups[0].episodes;
+  let done = 0, pending = 0, mb = 0;
+  for (let i = 0; i < eps.length; i++) {
+    const t = state.cacheTasks[cacheKeyOf(i)];
+    if (!t) continue;
+    if (t.status === 'done') { done++; mb += t.sizeMB || 0; }
+    else if (t.status === 'queued' || t.status === 'running') pending++;
+  }
+  box.innerHTML = done || pending
+    ? `已缓存 ${done}/${eps.length} 集, 共 ${mb.toFixed(0)}MB` + (pending ? `, ${pending} 集排队中` : '')
+      + (done ? ` <a href="#" onclick="event.preventDefault();openCacheList()">查看/清理</a>` : '')
+    : '点分集右下角角标可单独缓存, 缓存过的集重看秒加载';
+}
+
+// 已缓存列表弹窗: 一集一个 .ts, 可逐集删除
+async function openCacheList() {
+  const d = await api('/api/cache').catch(() => null);
+  if (!d) return toast('读取缓存信息失败');
+  const mine = (d.episodes || []).filter(e => e.file === state.video.lib && e.videoId === state.video.id);
+  if (!mine.length) return toast('本片暂无已缓存的分集');
+  const lines = mine.map((e, i) =>
+    `${i + 1}. ${e.episodeName} — ${e.sizeMB}MB (${e.segs}片)\n   ${e.pl}`).join('\n');
+  if (confirm(`已缓存 ${mine.length} 集, 共 ${d.episodesMB}MB (全部影片合计)\n\n${lines}\n\n确定 = 逐集删除\n取消 = 关闭`)) {
+    for (const e of mine) {
+      await api('/api/cache/task', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'delete', file: state.video.lib, videoId: state.video.id,
+          groupIndex: e.groupIndex || 0, episodeIndex: e.episodeIndex,
+        }),
+      }).catch(() => {});
+    }
+    toast('已清理本片缓存');
+    refreshCacheTasks();
+  }
 }
 
 async function startCache(i) {
@@ -472,8 +515,16 @@ async function cacheClick(i) {
       });
       toast('已取消缓存');
     } else if (t && t.status === 'done') {
-      if (!confirm('该集已缓存过, 重新下载一遍?')) return;
-      await startCache(i);
+      // 已缓存: 点击可选择重新下载或删除该集缓存文件
+      if (confirm(`该集已缓存 ${t.sizeMB || 0}MB\\n\\n确定 = 重新下载\\n取消 = 再选是否删除缓存`)) {
+        await startCache(i);
+      } else if (confirm('删除这集的缓存文件?(磁盘上直接删掉该 .ts, 释放空间)')) {
+        const r = await api('/api/cache/task', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'delete', file: v.lib, videoId: v.id, groupIndex: 0, episodeIndex: i }),
+        });
+        toast(`已删除该集缓存${r.freedMB ? `, 释放 ${r.freedMB}MB` : ''}`);
+      }
     } else {
       await startCache(i);
     }
@@ -485,14 +536,17 @@ async function cacheAll() {
   const v = state.video;
   if (!v) return;
   const eps = v.groups[0].episodes;
-  if (!confirm(`把全部 ${eps.length} 集加入缓存队列?\n(后台逐集下载, 每集约百MB级, 注意磁盘空间)`)) return;
-  for (let i = 0; i < eps.length; i++) {
-    await api('/api/cache/task', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'start', file: v.lib, videoId: v.id, groupIndex: 0, episodeIndex: i }),
-    }).catch(e => toast(`第 ${i + 1} 集加入失败: ${e.message}`));
-  }
-  toast(`已把 ${eps.length} 集加入缓存队列`);
+  const pending = eps.filter((_, i) => {
+    const t = state.cacheTasks[cacheKeyOf(i)];
+    return !t || (t.status !== 'done' && t.status !== 'queued' && t.status !== 'running');
+  });
+  if (!pending.length) return toast('全部集都已缓存或已在队列中');
+  if (!confirm(`把 ${pending.length} 集未缓存的加入队列?(共 ${eps.length} 集, 后台逐集下载成单个 .ts 文件, 注意磁盘空间)`)) return;
+  const r = await api('/api/cache/task', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'startSeason', file: v.lib, videoId: v.id, groupIndex: 0 }),
+  }).catch(e => { toast(`加入失败: ${e.message}`); return null; });
+  if (r) toast(`已加入 ${r.queued} 集到缓存队列(共 ${r.total} 集)`);
   refreshCacheTasks();
 }
 

@@ -6,9 +6,8 @@
  *   PORT=9000 node server.js             # 自定义端口
  *   HOST=127.0.0.1 node server.js        # 仅本机访问
  *   NO_OPEN=1 node server.js             # 不自动打开浏览器
- *   CACHE_DIR=D:/video-cache node server.js  # 分片磁盘缓存目录(默认 <项目>/cache, 改目录启动时自动迁移旧缓存)
- *   CACHE_MAX_MB=8192 node server.js     # 磁盘缓存上限 MB(默认不限, 超限按最久未用淘汰)
- *   M3U8_CACHE_HOURS=6 node server.js    # m3u8 播放列表本地缓存时长(小时, 默认 6, 0=不缓存)
+ *   CACHE_DIR=D:/video-cache node server.js  # 缓存目录(默认 <项目>/cache, 改目录启动时自动迁移旧缓存)
+ *                                            # 只有手动缓存的整集会写盘, 播放过程不落文件
  *
  * 资源结构(多目录, 递归扫描):
  *   resources/<任意子目录>/<片库>.json    # crawl.js 生成; 新增文件刷新页面即生效
@@ -18,9 +17,9 @@
  *   GET  /api/video?file=&id=            影片详情+分集+观看进度
  *   GET  /api/history                    观看历史
  *   POST /api/history                    {action:'save'|'remove'|'clear',...}
- *   GET  /api/cache                      磁盘缓存状态(目录/分片数/用量/上限)
+ *   GET  /api/cache                      已缓存的整集列表(一集一个 .ts/总用量/目录)
  *   GET  /api/cache/tasks                手动缓存任务列表(整集预下载进度)
- *   POST /api/cache/task                 手动缓存: {action:'start'|'cancel'|'remove', file, videoId, groupIndex, episodeIndex}
+ *   POST /api/cache/task                 手动缓存: {action:'start'|'startSeason'|'cancel'|'remove'|'delete'|'clearErrors',...}
  *   GET  /proxy?url=                     m3u8/ts 反向代理(解决跨域/防盗链)
  */
 'use strict';
@@ -41,15 +40,9 @@ const RES_DIR = path.join(__dirname, 'resources');
 const DATA_DIR = path.join(__dirname, 'data');
 const HISTORY_FILE = path.join(DATA_DIR, 'history.json');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
-// 磁盘分片缓存目录: 默认 <项目>/cache, CACHE_DIR 可改(相对路径按项目目录解析)
+// 缓存目录: 默认 <项目>/cache, CACHE_DIR 可改(相对路径按项目目录解析)
+// 只有手动缓存的整集会写盘(cache/episodes/), 播放过程不落任何文件
 const CACHE_DIR = path.resolve(__dirname, process.env.CACHE_DIR || 'cache');
-const CACHE_SEG_DIR = path.join(CACHE_DIR, 'seg');
-// 落盘总量上限(字节), CACHE_MAX_MB 可改(默认不限); 超限按最久未用淘汰
-const rawMaxMb = parseFloat(process.env.CACHE_MAX_MB);
-const CACHE_MAX_BYTES = (Number.isFinite(rawMaxMb) && rawMaxMb >= 0 ? rawMaxMb : 0) * 1024 * 1024;
-// m3u8 播放列表文本缓存 TTL: 重看时 playlist 直接本地出, 启动零回源(带 sign 的源到期自动回源刷新)
-const rawM3u8H = parseFloat(process.env.M3U8_CACHE_HOURS);
-const M3U8_TTL_MS = (Number.isFinite(rawM3u8H) && rawM3u8H >= 0 ? rawM3u8H : 6) * 3600 * 1000;
 
 const UA = 'okhttp/3.15';
 // keep-alive 连接池: 复用 TLS 连接, 消除每片 1.5s 的握手延迟(实测降到 0.3-0.7s)
@@ -163,9 +156,9 @@ function cachePut(url, buf, ct) {
   }
 }
 
-function loadSegment(url) { // 内存未命中 → 磁盘持久缓存 → 回源(成功后双写内存+磁盘)
-  return diskRead(url).then(buf => {
-    if (buf) { cachePut(url, buf, 'video/mp2t'); return buf; }
+function loadSegment(url) { // 内存未命中 → 整集单文件 → 回源(不落盘)
+  return readEpisodeSegment(url).then(fromEpi => {
+    if (fromEpi) { cachePut(url, fromEpi, 'video/mp2t'); return fromEpi; }
     return new Promise((resolve, reject) => {
       upstream(url, null, up => {
         const chunks = [];
@@ -173,7 +166,6 @@ function loadSegment(url) { // 内存未命中 → 磁盘持久缓存 → 回源
         up.on('end', () => {
           const b = Buffer.concat(chunks);
           cachePut(url, b, up.headers['content-type']);
-          if (up.statusCode === 200) diskWrite(url, b); // 非 200(防盗链页/404)不落盘
           resolve(b);
         });
         up.on('error', reject);
@@ -193,16 +185,6 @@ function fetchSegment(url) {
   return p;
 }
 
-function diskTouch(url) { // 磁盘已有该分片: 挪到 LRU 末尾续命, 返回是否命中
-  if (diskDisabled) return false;
-  const key = segUrlKey(url);
-  if (!diskFiles.has(key)) return false;
-  const size = diskFiles.get(key);
-  diskFiles.delete(key);
-  diskFiles.set(key, size);
-  return true;
-}
-
 function prefetchAround(segUrl) {
   const pos = segIndex.get(segUrl);
   if (!pos) return;
@@ -210,87 +192,107 @@ function prefetchAround(segUrl) {
   if (!list) return;
   for (let k = pos.i + 1; k <= Math.min(pos.i + PREFETCH_AHEAD, list.length - 1); k++) {
     const u = list[k];
-    if (segCache.has(u) || segInflight.has(u) || diskTouch(u)) continue; // 内存/在途/磁盘已有: 跳过
+    if (segCache.has(u) || segInflight.has(u) || epiBySeg.has(u)) continue; // 内存/在途/整集文件: 跳过
     fetchSegment(u).catch(() => {});
   }
 }
 
-/* ---------------- 磁盘持久缓存 ----------------
- * 内存 LRU 只存 60 片热数据, 重启/隔天重看仍要回源。
- * 播过的分片按 URL 为 key 落盘 cache/seg/<hash前2位>/<sha1>.ts,
- * 再次请求先查磁盘(毫秒级), 重复观看/重启后都秒播。
- * 总量超 CACHE_MAX_MB 按"最久未用"淘汰; 磁盘异常自动停用落盘, 不影响播放。 */
-const segUrlKey = url => {
-  const h = crypto.createHash('sha1').update(url).digest('hex');
-  return h.slice(0, 2) + '/' + h + '.ts';
-};
-const diskFiles = new Map();   // 分片相对路径 -> 字节数(插入顺序即新旧, 头部最久未用)
-const diskShards = new Set();  // 已就绪的二级目录, 避免重复 mkdir
-let diskBytes = 0;             // 落盘分片总大小(内存记账, 启动时扫描校准)
-let diskDisabled = false;      // 磁盘异常(满/无权限)后停用落盘, 播放退回纯内存+回源
+/* ---------------- 磁盘缓存策略 ----------------
+ * 只有"手动缓存"会写磁盘, 而且是整集一个 .ts 单文件(见下方整集缓存)。
+ * 边播边落的散片(cache/seg)与 playlist 文本缓存(cache/m3u8)已移除:
+ * 播放时只在内存 LRU(60 片)+ 整集单文件里取数, 不产生任何新文件。
+ * 这样磁盘上只有你主动缓存的东西, 删一集就是删一个文件。 */
+/* ---------------- 整集单文件缓存 ----------------
+ * 分片落盘会把一集拆成几百个小文件, 想清缓存就得逐个删, 磁盘也碎。
+ * 整集缓存改为: 一集一个 .ts 单文件(cache/episodes/<sha1>.ts) + 同名 .json 索引,
+ * 索引记录每片在单文件里的 [offset, length] 与原始 playlist 文本。
+ * 播放时按分片 URL 反查索引, 从单文件里读对应区间喂给播放器, 对外仍是原来的 m3u8 分片,
+ * 前端零改动; 想删缓存直接删这一集的两个文件即可。单文件不做自动淘汰,
+ * 由用户显式删除(整集缓存属于"主动下载", 不该被悄悄删掉)。 */
+const EPI_DIR = path.join(CACHE_DIR, 'episodes');
+const epiHash = pl => crypto.createHash('sha1').update(pl).digest('hex');
+const epiTsPath = pl => path.join(EPI_DIR, epiHash(pl) + '.ts');
+const epiMetaPath = pl => path.join(EPI_DIR, epiHash(pl) + '.json');
+const epiIndex = new Map();  // 媒体 playlist -> 索引(含 segments/byUrl)
+const epiBySeg = new Map();  // 分片 URL -> { pl, i }
+const epiPending = new Set(); // 正在合并进单文件的分片: 不再散落写小分片文件
+let epiBytes = 0;            // 单文件总字节(启动扫描 + 下载累加)
 
-const diskPath = key => path.join(CACHE_SEG_DIR, key);
+function epiRegister(pl, meta) {
+  meta.byUrl = new Map();
+  meta.segments.forEach((s, i) => { meta.byUrl.set(s.url, i); epiBySeg.set(s.url, { pl, i }); });
+  epiIndex.set(pl, meta);
+  // 登记分片顺序: 播放时 prefetchAround / segIndex 兜底都依赖它
+  segOrder.set(pl, meta.segments.map(s => s.url));
+  meta.segments.forEach((s, i) => segIndex.set(s.url, { pl, i }));
+}
 
-function diskRead(url) {
-  if (diskDisabled) return Promise.resolve(null);
-  return fs.promises.readFile(diskPath(segUrlKey(url))).then(buf => {
-    diskTouch(url);
-    return buf;
+function epiUnregister(pl) {
+  const meta = epiIndex.get(pl);
+  if (!meta) return;
+  for (const k of meta.byUrl.keys()) epiBySeg.delete(k);
+  epiIndex.delete(pl);
+  epiBytes -= meta.totalBytes || 0;
+  segOrder.delete(pl);
+}
+
+// 从单文件读一片: 命中返回 Buffer, 未命中/文件缺失返回 null(调用方回退到回源)
+function readEpisodeSegment(url) {
+  const hit = epiBySeg.get(url);
+  if (!hit) return Promise.resolve(null);
+  const meta = epiIndex.get(hit.pl);
+  const seg = meta && meta.segments[hit.i];
+  if (!seg) return Promise.resolve(null);
+  return fs.promises.open(epiTsPath(hit.pl), 'r').then(async fh => {
+    try {
+      const buf = Buffer.allocUnsafe(seg.length);
+      const r = await fh.read(buf, 0, seg.length, seg.offset);
+      return r.bytesRead === seg.length ? buf : null;
+    } finally { fh.close().catch(() => {}); }
   }).catch(() => null);
 }
 
-function diskWrite(url, buf) {
-  if (diskDisabled) return;
-  const key = segUrlKey(url);
-  const full = diskPath(key);
-  const shard = path.dirname(full);
-  if (!diskShards.has(shard)) {
-    try { fs.mkdirSync(shard, { recursive: true }); diskShards.add(shard); }
-    catch (e) { diskDisabled = true; return console.error(`缓存目录创建失败(${e.message}), 磁盘缓存停用`); }
-  }
-  fs.promises.writeFile(full, buf).then(() => {
-    if (diskFiles.has(key)) diskBytes -= diskFiles.get(key);
-    diskFiles.set(key, buf.length);
-    diskBytes += buf.length;
-    evictDisk();
-  }).catch(e => {
-    diskDisabled = true;
-    console.error(`分片写盘失败(${e.message}), 磁盘缓存停用`);
-  });
-}
-
-function evictDisk() {
-  if (!CACHE_MAX_BYTES || diskBytes <= CACHE_MAX_BYTES) return;
-  for (const [key, size] of diskFiles) { // Map 遍历按插入顺序: 从最久未用开始淘汰
-    if (diskBytes <= CACHE_MAX_BYTES) break;
-    diskFiles.delete(key);
-    diskBytes -= size;
-    fs.promises.unlink(diskPath(key)).catch(() => {}); // 偶发被占用删不掉: 记账已扣, 重启扫描自动校准
-  }
-}
-
-/* m3u8 播放列表文本缓存: 否则每次播放都要回源取 playlist(空闲后还要重付一次 TLS 握手),
- * 分片全在本地也快不起来。缓存原始文本, 出口仍走 rewriteM3u8, 分片顺序(segOrder)照常登记;
- * 手动缓存任务与代理共用本函数, 任务跑完两级 playlist 都已在本地。 */
-const M3U8_CACHE_DIR = path.join(CACHE_DIR, 'm3u8');
-const m3u8CachePath = url => path.join(M3U8_CACHE_DIR, crypto.createHash('sha1').update(url).digest('hex') + '.m3u8');
-
-async function getM3u8Text(url) {
-  if (M3U8_TTL_MS > 0 && !diskDisabled) {
+function loadEpisodeIndex() { // 启动扫描: 只读索引, 不读 .ts 内容
+  let names = [];
+  try { names = fs.readdirSync(EPI_DIR); } catch { return; }
+  epiBytes = 0;
+  for (const n of names) {
+    if (!n.endsWith('.json')) continue;
     try {
-      const st = await fs.promises.stat(m3u8CachePath(url));
-      if (Date.now() - st.mtimeMs < M3U8_TTL_MS) {
-        return fs.promises.readFile(m3u8CachePath(url), 'utf8');
-      }
+      const meta = JSON.parse(fs.readFileSync(path.join(EPI_DIR, n), 'utf8'));
+      if (!meta.pl || !Array.isArray(meta.segments) || !meta.segments.length) continue;
+      if (!fs.existsSync(epiTsPath(meta.pl))) continue; // 数据文件被删: 索引作废
+      epiRegister(meta.pl, meta);
+      epiBytes += meta.totalBytes || 0;
     } catch {}
   }
-  const text = await fetchText(url);
-  if (M3U8_TTL_MS > 0 && !diskDisabled) {
-    fs.promises.mkdir(M3U8_CACHE_DIR, { recursive: true })
-      .then(() => fs.promises.writeFile(m3u8CachePath(url), text, 'utf8'))
-      .catch(() => {});
+}
+
+// 该集对应的"媒体 playlist 地址"(即单文件名对应的 key): 反查索引或解析 m3u8
+async function mediaPlaylistOf(url) {
+  if (epiIndex.has(url)) return url;
+  const hit = epiBySeg.get(url);
+  if (hit) return hit.pl;
+  try { return (await fetchPlaylistMedia(url)).pl; } catch { return null; }
+}
+
+// 删除某集单文件缓存(播放索引同步注销); 返回是否真的删了东西
+async function epiRemove(pl) {
+  const meta = epiIndex.get(pl);
+  epiUnregister(pl);
+  let removed = !!meta;
+  for (const f of [epiTsPath(pl), epiMetaPath(pl)]) {
+    try { await fs.promises.unlink(f); removed = true; } catch {}
   }
-  return text;
+  return removed;
+}
+
+/* playlist 文本获取: 已整集缓存的集直接用索引里存的原文(零回源);
+ * 其余情况一律从上游取 —— 播放时不写任何文件(原有的 cache/m3u8 文本缓存已移除)。 */
+async function getM3u8Text(url) {
+  const epi = epiIndex.get(url);
+  if (epi && epi.text) return epi.text;
+  return fetchText(url);
 }
 
 /* 缓存目录迁移: 上次目录记录在 data/config.json, 与本次 CACHE_DIR 不同则把旧缓存 mv 过去 */
@@ -337,38 +339,14 @@ function migrateCacheDir() {
   saveConfig({ ...conf, cacheDir: CACHE_DIR });
 }
 
-/* 启动时扫描落盘分片, 建立大小记账(按 mtime 旧→新 ≈ 最久未用顺序) */
-function initDiskCacheStats() {
-  const found = [];
-  const walk = dir => {
-    let list = [];
-    try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const e of list) {
-      const full = path.join(dir, e.name);
-      if (e.isDirectory()) walk(full);
-      else if (e.isFile()) {
-        try { const st = fs.statSync(full); found.push([full, st.size, st.mtimeMs]); } catch {}
-      }
-    }
-  };
-  walk(CACHE_SEG_DIR);
-  diskFiles.clear(); diskShards.clear(); diskBytes = 0;
-  found.sort((a, b) => a[2] - b[2]);
-  for (const [full, size] of found) {
-    const rel = path.relative(CACHE_SEG_DIR, full).split(path.sep).join('/');
-    diskFiles.set(rel, size);
-    diskShards.add(path.dirname(full));
-    diskBytes += size;
-  }
-}
-
 /* ---------------- 手动缓存任务(整集预下载, 不播放也能缓存) ----------------
  * 页面点"缓存"→ 解析该集 m3u8 拿到全部分片 URL → 排队逐集下载(复用
- * fetchSegment, 自动落盘), 之后重看该集时全部命中磁盘秒播。
- * 同一时刻只下载一集(片内 4 并发), 排队 FIFO, 避免挤占播放带宽;
+ * fetchSegment), 按顺序拼成 cache/episodes/<sha1>.ts 单文件 + 偏移索引。
+ * 之后重看该集时从单文件读区间秒播, 想清缓存直接删这一个 .ts 文件。
+ * 同一时刻只下载一集(片内 SEG_TASK_WORKERS 并发), 排队 FIFO, 避免挤占播放带宽;
  * 任务记录存 data/cache-tasks.json, 重启后仍显示各集缓存状态。 */
 const CACHE_TASKS_FILE = path.join(DATA_DIR, 'cache-tasks.json');
-const SEG_TASK_WORKERS = 4;    // 单任务并发取片数
+const SEG_TASK_WORKERS = 4;    // 单任务并发取片数(实测 4 约 0.9MB/s, 再高会被 CDN 掐连接)
 const cacheTasks = new Map();  // key -> 任务(含已完成记录, 供页面显示"已缓存")
 const cacheQueue = [];         // 排队中的任务 key(FIFO)
 let cacheRunningKey = null;    // 当前正在下载的任务 key
@@ -376,11 +354,64 @@ let cacheRunningKey = null;    // 当前正在下载的任务 key
 const taskKey = (file, videoId, gi, i) => `${file}::${videoId}::${gi}::${i}`;
 const nowStr = () => new Date().toLocaleString('zh-CN', { hour12: false });
 
+// 把一集加入缓存队列; 已完整缓存的集直接返回 done 任务, 不重复下载
+function enqueueCacheTask({ file, videoId, gi, ei, v, ep }) {
+  const key = taskKey(file, videoId, gi, ei);
+  const meta = findEpisodeMeta(file, videoId, ep.url);
+  if (meta) {
+    const done = cacheTasks.get(key) || {
+      key, file, videoId, name: v.name, pic: v.pic || '',
+      groupIndex: gi, episodeIndex: ei, episodeName: ep.name, url: ep.url,
+      done: 0, total: 0, bytes: 0, sizeMB: 0,
+    };
+    done.status = 'done';
+    done.done = meta.segments.length;
+    done.total = meta.segments.length;
+    done.sizeMB = +((meta.totalBytes || 0) / 1048576).toFixed(1);
+    done.episodeFile = epiTsPath(meta.pl);
+    done.error = '';
+    done.updatedAt = nowStr();
+    cacheTasks.set(key, done);
+    persistCacheTasks();
+    return done;
+  }
+  const exist = cacheTasks.get(key);
+  if (exist && (exist.status === 'queued' || exist.status === 'running')) return exist; // 已在队列: 不重复排队
+  const task = {
+    key, file, videoId,
+    name: v.name, pic: v.pic || '',
+    groupIndex: gi, episodeIndex: ei,
+    episodeName: ep.name, url: ep.url,
+    status: 'queued', total: 0, done: 0, bytes: 0, sizeMB: 0, error: '',
+    updatedAt: nowStr(),
+  };
+  cacheTasks.set(key, task);
+  cacheQueue.push(key);
+  persistCacheTasks();
+  pumpCacheQueue();
+  return task;
+}
+
+function findEpisodeMeta(file, videoId, epUrl) {
+  for (const m of epiIndex.values()) {
+    if (m.url === epUrl) return m;
+  }
+  return null;
+}
+
 function loadCacheTasks() {
   try {
     const conf = JSON.parse(fs.readFileSync(CACHE_TASKS_FILE, 'utf8'));
     for (const [k, t] of Object.entries(conf.items || {})) {
-      if (t.status === 'running' || t.status === 'queued') { // 重启前的下载无法续, 标记中断
+      const meta = t.url ? findEpisodeMeta(t.file, t.videoId, t.url) : null;
+      if (meta) { // 单文件已完整落盘: 直接算完成, 覆盖重启前的中断/排队状态
+        t.status = 'done';
+        t.done = meta.segments.length;
+        t.total = meta.segments.length;
+        t.sizeMB = +((meta.totalBytes || 0) / 1048576).toFixed(1);
+        t.error = '';
+      } else if (t.status === 'running' || t.status === 'queued') {
+        // 重启前的下载无法续(单文件是半成品, 运行时已删), 标记中断供手动重试
         t.status = 'error';
         t.error = '服务重启, 任务中断';
       }
@@ -407,58 +438,109 @@ function fetchText(url) {
   });
 }
 
-// 取媒体 playlist 的全部分片绝对 URL; 主 playlist(多码率)递归进第一个子 playlist
-async function fetchPlaylistSegments(url, depth = 0) {
+// 取媒体 playlist 本身与全部分片绝对 URL; 主 playlist(多码率)递归进第一个子 playlist
+// 返回 { pl: 媒体 playlist 地址, text: 原始文本, segs: [分片绝对 URL] }
+async function fetchPlaylistMedia(url, depth = 0) {
   const text = await getM3u8Text(url);
   const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
   if (lines.some(l => l.startsWith('#EXTINF'))) {
-    return lines.filter(l => !l.startsWith('#')).map(l => new URL(l, url).href);
+    return { pl: url, text, segs: lines.filter(l => !l.startsWith('#')).map(l => new URL(l, url).href) };
   }
   if (depth < 3) {
     for (const l of lines) {
       let sub = null;
       if (!l.startsWith('#')) sub = l;
       else if (/STREAM-INF/i.test(l)) { const m = l.match(/URI="([^"]+)"/); if (m) sub = m[1]; }
-      if (sub) return fetchPlaylistSegments(new URL(sub, url).href, depth + 1);
+      if (sub) return fetchPlaylistMedia(new URL(sub, url).href, depth + 1);
     }
   }
   throw new Error('playlist 中未找到分片');
 }
 
+// 单集分片并发下载数: 实测并发 4 约 0.9MB/s(带宽上限), 8 会被 CDN 掐连接
+const SEG_TASK_CONC = SEG_TASK_WORKERS;
+
+async function fetchSegWithRetry(url, idx, total) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try { return await fetchSegment(url); }
+    catch (e) {
+      if (attempt === 2) throw new Error(`第 ${idx + 1}/${total} 片下载失败: ${e.message}`);
+      await new Promise(r => setTimeout(r, 500 * (attempt + 1))); // CDN 抖动: 退避重试
+    }
+  }
+}
+
+/* 整集下载: 分片按顺序拼成一个 .ts 单文件, 同时生成偏移索引。
+ * 分片并发取、按顺序写, 保证单文件内顺序与 playlist 一致;
+ * 中途取消/失败会清掉半成品(.part), 不留下无法播放的残缺文件。 */
 async function runCacheTask(task) {
   task.status = 'running';
   task.updatedAt = nowStr();
   persistCacheTasks();
+  const tsPath = epiTsPath(task.url);
+  const partPath = tsPath + '.part';
+  let handle = null;
+  let segUrls = null;
   try {
-    const segs = await fetchPlaylistSegments(task.url);
-    if (diskDisabled) throw new Error('磁盘缓存不可用(写盘失败已被停用)');
+    const { pl, text, segs } = await fetchPlaylistMedia(task.url);
+    if (!segs.length) throw new Error('playlist 中没有分片');
+    segUrls = segs;
+    segs.forEach(u => epiPending.add(u)); // 这些分片只进单文件, 不落散片
     task.total = segs.length;
-    let cursor = 0;
-    const worker = async () => {
-      while (task.status === 'running' && !diskDisabled) {
-        const i = cursor++;
-        if (i >= segs.length) return;
-        let buf;
-        try { buf = await fetchSegment(segs[i]); }
-        catch {
-          await new Promise(r => setTimeout(r, 400)); // CDN 抖动: 重试一次
-          try { buf = await fetchSegment(segs[i]); }
-          catch (e2) { throw new Error(`第 ${i + 1}/${segs.length} 片下载失败: ${e2.message}`); }
-        }
-        if (task.status !== 'running') return; // 已取消/移除: 不再计数
+    task.done = 0; task.bytes = 0; task.sizeMB = 0;
+    await fs.promises.mkdir(EPI_DIR, { recursive: true });
+    await fs.promises.unlink(partPath).catch(() => {}); // 清掉上次中断的半成品
+    handle = await fs.promises.open(partPath, 'w');
+
+    const segments = [];   // [{ url, offset, length }]
+    let offset = 0;
+    for (let i = 0; i < segs.length; i += SEG_TASK_CONC) {
+      if (task.status !== 'running') break;
+      const wave = segs.slice(i, i + SEG_TASK_CONC);
+      const bufs = await Promise.all(wave.map((u, k) => fetchSegWithRetry(u, i + k, segs.length)));
+      for (let k = 0; k < wave.length; k++) {
+        const buf = bufs[k];
+        await handle.write(buf, 0, buf.length, offset);
+        segments.push({ url: wave[k], offset, length: buf.length });
+        offset += buf.length;
         task.done += 1;
         task.bytes += buf.length;
-        task.sizeMB = +(task.bytes / 1048576).toFixed(1);
-        if (task.done % 100 === 0) persistCacheTasks();
       }
-    };
-    await Promise.all(Array.from({ length: Math.min(SEG_TASK_WORKERS, segs.length || 1) }, worker));
-    if (task.status === 'running') {
-      if (diskDisabled) { task.status = 'error'; task.error = '磁盘写入失败, 磁盘缓存已停用'; }
-      else task.status = 'done';
+      task.sizeMB = +(task.bytes / 1048576).toFixed(1);
+      task.updatedAt = nowStr();
+      persistCacheTasks();
     }
+    await handle.close();
+    handle = null;
+
+    if (task.status !== 'running') { // 已取消: 删除半成品
+      await fs.promises.unlink(partPath).catch(() => {});
+      return;
+    }
+
+    await fs.promises.rename(partPath, tsPath);
+    const meta = {
+      pl, url: task.url, text,
+      file: task.file || '', videoId: task.videoId || '',
+      groupIndex: task.groupIndex | 0, episodeIndex: task.episodeIndex | 0,
+      name: task.name || '', episodeName: task.episodeName || '',
+      segments, totalBytes: offset,
+      createdAt: nowStr(),
+    };
+    await fs.promises.writeFile(epiMetaPath(pl), JSON.stringify(meta), 'utf8');
+    epiUnregister(pl); // 重新下载同一集: 先注销旧索引, 避免旧分片 URL 残留
+    epiRegister(pl, meta);
+    epiBytes += offset;
+    task.status = 'done';
+    task.error = '';
   } catch (e) {
+    if (handle) await handle.close().catch(() => {});
+    await fs.promises.unlink(partPath).catch(() => {});
     if (task.status === 'running') { task.status = 'error'; task.error = e.message; }
+  } finally {
+    // 收尾清掉"进行中"标记, 后续播放可正常落散片缓存(变量在 try 前声明, 失败时可能是空)
+    if (segUrls) segUrls.forEach(u => epiPending.delete(u));
+    else if (task.url) epiPending.clear();
   }
   task.updatedAt = nowStr();
   persistCacheTasks();
@@ -661,23 +743,20 @@ const server = http.createServer(async (req, res) => {
         const g = v && (v.groups || [])[gi];
         const ep = g && (g.episodes || [])[ei];
         if (!ep || !ep.url) return json(res, 404, { error: '未找到该分集' });
-        const exist = cacheTasks.get(key);
-        if (exist && (exist.status === 'queued' || exist.status === 'running')) {
-          return json(res, 200, { task: exist }); // 已在队列/下载中: 不重复排队
-        }
-        const task = {
-          key, file: body.file, videoId: body.videoId,
-          name: v.name, pic: v.pic || '',
-          groupIndex: gi, episodeIndex: ei,
-          episodeName: ep.name, url: ep.url,
-          status: 'queued', total: 0, done: 0, bytes: 0, sizeMB: 0, error: '',
-          updatedAt: nowStr(),
-        };
-        cacheTasks.set(key, task);
-        cacheQueue.push(key);
-        persistCacheTasks();
-        pumpCacheQueue();
-        return json(res, 200, { task });
+        return json(res, 200, { task: enqueueCacheTask({ file: body.file, videoId: body.videoId, gi, ei, v, ep }) });
+      }
+      if (body.action === 'startSeason') { // 整季批量: 一次性把全部未缓存的集加入队列
+        const lib = loadLibraries().find(l => l.file === body.file);
+        const v = lib && lib.videos.find(x => x.id === body.videoId);
+        const g = v && (v.groups || [])[gi];
+        if (!g) return json(res, 404, { error: '未找到该影片' });
+        const added = [];
+        (g.episodes || []).forEach((ep, i) => {
+          if (!ep || !ep.url) return;
+          const t = enqueueCacheTask({ file: body.file, videoId: body.videoId, gi, ei: i, v, ep });
+          if (t && t.status === 'queued') added.push(i);
+        });
+        return json(res, 200, { ok: true, queued: added.length, total: (g.episodes || []).length });
       }
       if (body.action === 'cancel') {
         const t = cacheTasks.get(key);
@@ -701,16 +780,57 @@ const server = http.createServer(async (req, res) => {
         persistCacheTasks();
         return json(res, 200, { ok: true });
       }
+      if (body.action === 'clearErrors') { // 清掉失败/中断记录, 页面不再显示红角标
+        let n = 0;
+        for (const [k, t] of [...cacheTasks]) {
+          if (t.status === 'error' || t.status === 'canceled') { cacheTasks.delete(k); n++; }
+        }
+        persistCacheTasks();
+        return json(res, 200, { ok: true, cleared: n });
+      }
+      if (body.action === 'delete') { // 删除该集的整集单文件缓存(磁盘上直接少一个大文件)
+        const t = cacheTasks.get(key);
+        if (t && (t.status === 'queued' || t.status === 'running')) {
+          const qi = cacheQueue.indexOf(key);
+          if (qi >= 0) cacheQueue.splice(qi, 1);
+          t.status = 'canceled';
+        }
+        const lib = loadLibraries().find(l => l.file === body.file);
+        const v = lib && lib.videos.find(x => x.id === body.videoId);
+        const ep = v && v.groups && v.groups[gi] && v.groups[gi].episodes[ei];
+        let freedMB = 0;
+        if (ep) { // 按该集 playlist 找到对应单文件
+          const pls = new Set([ep.url]);
+          const media = await mediaPlaylistOf(ep.url);
+          if (media) pls.add(media);
+          for (const pl of pls) {
+            const meta = epiIndex.get(pl);
+            if (meta) freedMB += (meta.totalBytes || 0) / 1048576;
+            await epiRemove(pl);
+          }
+        }
+        cacheTasks.delete(key);
+        persistCacheTasks();
+        return json(res, 200, { ok: true, freedMB: +freedMB.toFixed(1) });
+      }
       return json(res, 400, { error: 'bad action' });
     }
 
     if (p === '/api/cache') {
+      const epiList = [...epiIndex.values()].map(m => ({
+        pl: m.pl, url: m.url, file: m.file, videoId: m.videoId,
+        groupIndex: m.groupIndex | 0, episodeIndex: m.episodeIndex | 0,
+        name: m.name, episodeName: m.episodeName,
+        sizeMB: +((m.totalBytes || 0) / 1048576).toFixed(1),
+        segs: m.segments.length, createdAt: m.createdAt,
+      }));
       return json(res, 200, {
         dir: CACHE_DIR,
-        enabled: !diskDisabled,
-        files: diskFiles.size,
-        usedMB: Math.round(diskBytes / 1048576),
-        maxMB: CACHE_MAX_BYTES ? Math.ceil(CACHE_MAX_BYTES / 1048576) : 0, // 0=不限
+        enabled: cacheDirReady,
+        // 整集单文件: 一集一个 .ts, 直接删文件即可清缓存
+        episodes: epiList,
+        episodesMB: +((epiBytes) / 1048576).toFixed(1),
+        episodesDir: EPI_DIR,
       });
     }
 
@@ -740,13 +860,14 @@ process.on('unhandledRejection', e => logCrash('unhandledRejection', e));
 
 /* ---------------- 启动 ---------------- */
 migrateCacheDir();    // 上次缓存目录与本次不同: 把旧缓存 mv 到新目录
+let cacheDirReady = true;  // 缓存目录不可用时只影响手动缓存, 播放照常(纯内存+回源)
 try {
-  fs.mkdirSync(CACHE_SEG_DIR, { recursive: true });
+  fs.mkdirSync(EPI_DIR, { recursive: true });
 } catch (e) {
-  diskDisabled = true;
-  console.error(`缓存目录创建失败(${e.message}), 磁盘缓存停用`);
+  cacheDirReady = false;
+  console.error(`缓存目录创建失败(${e.message}), 手动缓存不可用`);
 }
-initDiskCacheStats(); // 扫描已有缓存, 建立大小记账
+loadEpisodeIndex();   // 载入整集单文件索引(一集一个 .ts)
 loadCacheTasks();     // 载入手动缓存任务记录(重启前未完成的标记为中断)
 
 function lanAddresses() {
@@ -774,7 +895,8 @@ server.listen(PORT, HOST, () => {
     : [`http://${HOST}:${PORT}`];
   console.log('影视工具已启动:');
   urls.forEach(u => console.log(`  ${u}`));
-  console.log(`磁盘缓存: ${CACHE_DIR} — ${diskFiles.size} 片 / ${Math.round(diskBytes / 1048576)}MB, 上限 ${CACHE_MAX_BYTES ? Math.ceil(CACHE_MAX_BYTES / 1048576) + 'MB' : '不限'}`);
+  console.log(`缓存目录: ${CACHE_DIR}(只有手动缓存会写盘)`);
+  console.log(`整集缓存: ${epiIndex.size} 集 / ${Math.round(epiBytes / 1048576)}MB(一集一个 .ts, 位于 ${EPI_DIR})`);
   const libs = loadLibraries();
   console.log(`片库: ${libs.map(l => `${l.file}(${l.videos.length}部)`).join(', ') || '无 — 先运行 node crawl.js'}`);
 

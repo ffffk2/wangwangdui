@@ -9,6 +9,8 @@
 - 公司网络直连 `gh-proxy.com` 会被防火墙拦（返回 Fortinet 拦截页），改用镜像：把前缀换成 `https://ghproxy.net/` 或用 `https://cdn.jsdelivr.net/gh/noimank/tvbox@master/tvboxmuti.json`。
 - 多仓 → 子配置 → 采集源：部分子配置是 AES 加密（`2423` 开头 hex，如饭太硬/南风/无意，暂不支持）；明文子配置中已验证可用的 maccms 搜索接口清单见 README「资源来源」。**当前默认爬取源 = 暴风** `https://bfzyapi.com/api.php/provide/vod/`。
 - 直链特征：暴风/光速/百度/360 为静态路径较稳；量子/非凡带 `sign` 会过期。《汪汪队》23 分钟即完整一集（"52 集"实为 26 集重复）。
+- **汪汪队片库现状**：只有一个文件 `resources/汪汪队/baidu.json`，共 **9 部 222 集**（第一~九季）。其中第一/二/四/五/六/七/八/九季来自百度源（1080p，第一季 ~3.1Mbps、四~八季 3~4Mbps，画质最好），**第三季 23 集来自暴风源**（`bfzym3u8`）——因为百度源的第三季是 48 集半集拆分（每集 11 分钟，把完整集拆两半），暴风才有 23 分钟完整版。`baofeng.json.back` 已删除（原 16 部 260 集，含第十季/小砾工程家族/大电影，已按要求不要）。
+- 百度源各季实测码率(kbps)：一 3106 / 二 1683 / 四 3059 / 五 3979 / 六 3371 / 七 3419 / 八 3029 / 九 1926；暴风对应：一 1828 / 二 1773 / 四 1562 / 五 1737 / 六 1898 / 七 1689 / 八 2318 / 九 1946 / 三 1695。
 
 ## 目录与职责
 
@@ -16,7 +18,7 @@
 - `server.js` — 全部后端：静态页 + `/api/*` + `/proxy`（m3u8 反代、重写、分片预取/磁盘缓存）
 - `public/` — 前端（原生 JS，无框架无构建）：`app.js` / `index.html` / `style.css`；`vendor/hls.min.js` 为本地内置 hls.js，离线可用
 - `resources/**/*.json` — 片库数据（爬虫产物，支持任意层级子目录）
-- `cache/` — 分片磁盘缓存（运行时自动生成）：播过的分片按 URL 落盘，重看秒播；`CACHE_DIR` 可改位置
+- `cache/` — 磁盘缓存，**只有手动/批量缓存会写**（`cache/episodes/` 一集一个 `.ts` + 同名 `.json` 偏移索引）；播放过程不落任何文件（只在内存 LRU 里留 60 片）；`CACHE_DIR` 可改位置
 - `data/history.json` — 观看历史/进度（运行时自动生成）；`data/config.json` 记录上次缓存目录（改 `CACHE_DIR` 时启动自动 mv 迁移）；`data/cache-tasks.json` 记录手动缓存任务状态
 
 ## 常用命令
@@ -35,8 +37,8 @@ PORT=9000 HOST=127.0.0.1 NO_OPEN=1 node server.js
 ## 架构边界与关键设计
 
 - 播放链路：`播放器 → /proxy?url=<上游> → 采集站CDN`。m3u8 返回前被 `rewriteM3u8` 重写：分片与内嵌 URI 全部换成代理地址，并记录分片顺序（`segOrder`/`segIndex`）供预取定位。
-- 分片缓存（server.js）：内存 LRU `segCache`（上限 60 片）+ 磁盘持久缓存（默认 `<项目>/cache`，`CACHE_DIR` 可改、落盘总量默认不限，`CACHE_MAX_MB` 可设上限、超限最久未用淘汰）+ `fetchSegment` 单飞去重 + `prefetchAround` 预取后 3 片；分片按 URL 的 sha1 落盘 `cache/seg/<hash前2位>/`，写盘异常自动停用不影响播放；改 `CACHE_DIR` 启动时把旧目录 mv 到新目录（上次目录记录在 `data/config.json`）。m3u8 播放列表文本同样落盘 `cache/m3u8/`（TTL 默认 6 小时 `M3U8_CACHE_HOURS`，出口仍走 `rewriteM3u8` 登记 segOrder；代理与手动缓存任务共用 `getM3u8Text`），重看时启动零回源。前端 hls 配置 `maxBufferLength: 60`。调整这些参数需同步更新 README 的性能表格。
-- 手动缓存（server.js + app.js）：详情页/播放页点分集角标或"全部缓存"→ `POST /api/cache/task`（start/cancel/remove）进入 FIFO 任务队列；`fetchPlaylistSegments` 解析该集 m3u8（主 playlist 递归进第一个子档）取全部片段 URL，片内 4 并发复用 `fetchSegment` 落盘。同一时刻只下载一集（不挤占播放带宽）；任务记录持久化在 `data/cache-tasks.json`（重启时 running/queued 标记为中断），前端 2s 轮询 `/api/cache/tasks` 刷新角标（⬇/排队/x/y/✓/!）。
+- 分片读取（server.js）：`loadSegment` 的取数顺序是 **内存 LRU `segCache`（60 片）→ 整集单文件 `readEpisodeSegment` → 回源**，配 `fetchSegment` 单飞去重 + `prefetchAround` 预取后 3 片。**播放全程不写磁盘**：早期的 `cache/seg` 散片落盘与 `cache/m3u8` playlist 文本缓存已移除（`CACHE_MAX_MB`、`M3U8_CACHE_HOURS` 两个环境变量随之取消），改 `CACHE_DIR` 仍会在启动时把旧目录 mv 到新目录（上次目录记录在 `data/config.json`）。前端 hls 配置 `maxBufferLength: 60`。
+- **手动/批量缓存（整集单文件）**：详情页点分集角标、或"全部缓存"→ `POST /api/cache/task`（`start` / `startSeason` / `cancel` / `remove` / `delete` / `clearErrors`）进入 FIFO 任务队列；`fetchPlaylistMedia` 解析该集 m3u8（主 playlist 递归进第一个子档）取全部片段 URL，片内 4 并发（`SEG_TASK_WORKERS`，实测 0.9MB/s、8 并发会被 CDN 掐连接）抓取，按顺序写进 `cache/episodes/<sha1(playlist)>.ts`，同时生成 `.json` 索引记录每片 `[offset,length]` 与原始 playlist 文本。播放时 `loadSegment` 先查索引从单文件读区间（毫秒级，零回源），前端零改动；这些集不产生任何散片。取消/失败会删掉 `.part` 半成品。单文件不做自动淘汰（显式下载的数据不该被悄悄删），靠 `delete` 或手删文件清理。同一时刻只下载一集；任务记录在 `data/cache-tasks.json`（重启时若单文件已完整则直接算 done，否则标记中断），前端 2s 轮询角标（⬇/排队/x/y/✓/!）。
 - 片库即时生效：`/api/library` 每次请求都递归重扫 `resources/**/*.json`，新增/修改片库文件无需重启服务。
 - 影片 `file` 标识 = 相对 `resources/` 的 **posix 风格**路径（`path.sep` 统一替换为 `/`），跨平台一致；`/api/video` 用 `file` + `id` 定位。
 - 历史进度：前端每 5 秒 POST `/api/history`（action=save）；key 为 `file::videoId`，字段结构见 server.js 的 save 分支。
